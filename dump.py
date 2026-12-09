@@ -11,6 +11,8 @@ import screens
 from typing import Iterator, BinaryIO, TextIO
 from ignore import IGNORED_TOPIC_ID
 from pathlib import Path
+from contextlib import nullcontext
+from nxtor_catalog import find_title_id
 
 _LOG_FORMAT = "%(levelname)s :: %(message)s"
 _POSTERS_DIR = Path("posters")
@@ -37,6 +39,7 @@ def dump(
     with_posters: bool,
     with_screenshots: bool,
     out_fp: TextIO,
+    catalog_source: TextIO | None = None,
 ) -> None:
     context = iterparse(xml_source)
     context = iter(context)
@@ -44,6 +47,9 @@ def dump(
 
     out_fp.write("[\n")
     is_first = True
+    if catalog_source is not None:
+        catalog_source.write("[\n")
+    first_source = True
 
     for event, elem in context:
         if event == "end" and elem.tag == "torrent":
@@ -53,12 +59,20 @@ def dump(
             del_elem = elem.find("del")
             content_elem = elem.find("content")
 
+            topic = elem.get("id", "")
+            if (catalog_source is not None and topic.isdecimal() and forum_elem is not None
+                and forum_elem.get("id") == str(forum_id)
+                and (del_elem is not None or int(topic) in IGNORED_TOPIC_ID)):
+                if not first_source:
+                    catalog_source.write(",\n")
+                first_source = False
+                json.dump({"topic_id": int(topic), "deleted": True}, catalog_source)
+
             if (
                 title_elem is not None
                 and forum_elem is not None
                 and torrent_elem is not None
                 and content_elem is not None
-                and del_elem is None
             ):
                 # check topic id
                 topic_id = elem.attrib.get("id")
@@ -66,7 +80,7 @@ def dump(
                     raise ValueError("elem.attrib.id is None")
                 topic_id = int(topic_id)
 
-                if topic_id not in IGNORED_TOPIC_ID:
+                if topic_id not in IGNORED_TOPIC_ID and del_elem is None:
                     # check torrent size
                     size = elem.attrib.get("size")
                     if size is None:
@@ -109,18 +123,13 @@ def dump(
 
                     if forum_id == _forum_id:
                         _poster = ""
+                        screenshots = []
+                        content_text = content_elem.text or ""
                         try:
-                            # check topic content text
-                            content_text = content_elem.text
-                            if content_text is None:
-                                raise ValueError("content_elem.text is None")
-
-                            # check topic poster
-                            _poster = poster.from_content(content_text)
-                            screenshots = []
                             if with_screenshots:
                                 screenshots = screens.from_content(content_text)
-                            if with_posters:
+                            _poster = poster.from_content(content_text)
+                            if with_posters and _poster:
                                 _poster = poster.load_into_dir(
                                     torrent_hash, _poster, _POSTERS_DIR
                                 )
@@ -141,6 +150,18 @@ def dump(
                         is_first = False
                         json.dump(entry, out_fp, ensure_ascii=False)
 
+                        if catalog_source is not None:
+                            epoch = elem.get("unixts", "")
+                            source = dict(entry, topic_id=topic_id, title_id=find_title_id(
+                                (file.get("name", "") for file in elem.findall(".//file")), content_text
+                            ), previous_hashes=[old.get("hash", "") for old in elem.findall("old")])
+                            if epoch.isdecimal():
+                                source["published_date"] = int(epoch)
+                            if not first_source:
+                                catalog_source.write(",\n")
+                            first_source = False
+                            json.dump(source, catalog_source, ensure_ascii=False)
+
                         logging.info(f"Add {topic_id}: {entry}")
                 else:
                     logging.info(f"Ignore {topic_id}")
@@ -148,6 +169,8 @@ def dump(
             root.clear()
 
     out_fp.write("\n]\n")
+    if catalog_source is not None:
+        catalog_source.write("\n]\n")
 
 
 if __name__ == "__main__":
@@ -160,6 +183,7 @@ if __name__ == "__main__":
     )
     parser.add_argument("forum_id", type=int, help="rutracker forum id (int)")
     parser.add_argument("output", type=Path, help="output json file path (Path)")
+    parser.add_argument("--catalog-source", type=Path, help="write source records for nxtor_catalog.py")
 
     parser.add_argument(
         "--posters", "-p", action="store_true", help="download posters locally (bool)"
@@ -196,7 +220,8 @@ if __name__ == "__main__":
         xml_source = args.xml_path
         logging.info(f"Reading XML from file: {xml_source}")
 
-    with open(args.output, "w", encoding="utf-8") as out_fp:
-        dump(xml_source, args.forum_id, args.posters, args.screenshots, out_fp)
+    catalog_output = args.catalog_source.open("w", encoding="utf-8") if args.catalog_source else nullcontext()
+    with catalog_output as source, open(args.output, "w", encoding="utf-8") as out_fp:
+        dump(xml_source, args.forum_id, args.posters, args.screenshots, out_fp, source)
 
     logging.info("Script finished successfully.")

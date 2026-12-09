@@ -14,7 +14,7 @@ RUN mkdir /output
 
 COPY . .
 
-CMD bash -c "\
+CMD bash -o pipefail -c "\
     MAGNET_LINK=\$(cat magnet.txt) && \
     echo '=== Start torrent download ===' && \
     aria2c --bt-metadata-only=false \
@@ -23,5 +23,5 @@ CMD bash -c "\
            --seed-time=0 \
            \"\$MAGNET_LINK\" && \
     echo '=== Download complete. Start dumper ===' && \
-    xz -d -c *.xml.xz | python dump.py --screenshots - 1605 /output/result.json \
+    xz -d -c *.xml.xz | python dump.py --screenshots --catalog-source /output/nxtor-source.json - 1605 /output/result.json \
 "

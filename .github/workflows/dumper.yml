@@ -2,8 +2,18 @@ name: Run dump script and publish release
 
 on:
   workflow_dispatch:
+    inputs:
+      full_dump:
+        description: Rebuild from the full dump instead of applying the Atom feed
+        type: boolean
+        default: true
   schedule:
     - cron: "0 3 15 * *"
+    - cron: "17 */2 * * *"
+
+concurrency:
+  group: switch-catalog
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -11,12 +21,41 @@ permissions:
 jobs:
   run-dump:
     runs-on: ubuntu-latest
+    env:
+      FULL_DUMP: ${{ github.event.schedule == '0 3 15 * *' || inputs.full_dump == true }}
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v7
 
+      - name: Set Up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Load Catalog State
+        id: catalog
+        shell: bash
+        run: |
+          state="$RUNNER_TEMP/catalog-data"
+          if git ls-remote --exit-code origin refs/heads/catalog-data > /dev/null; then
+            git fetch --no-tags origin refs/heads/catalog-data
+            git worktree add --detach "$state" FETCH_HEAD
+            echo 'ready=true' >> "$GITHUB_OUTPUT"
+          else
+            status=$?
+            if [ "$status" -ne 2 ]; then exit "$status"; fi
+            if [ "$FULL_DUMP" = true ]; then
+              git worktree add --detach "$state" HEAD
+              git -C "$state" switch --orphan catalog-data
+              echo 'ready=true' >> "$GITHUB_OUTPUT"
+            else
+              echo 'Run a full dump to initialize the nxtor catalog.' >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+
       - name: Free Disk Space
+        if: env.FULL_DUMP == 'true'
         run: |
           sudo rm -rf /usr/local/lib/android
           sudo rm -rf /usr/share/dotnet
@@ -25,23 +64,56 @@ jobs:
           sudo apt-get clean
 
       - name: Build Docker Image
+        if: env.FULL_DUMP == 'true'
         run: docker build -t dump-script:latest .
 
       - name: Run Docker Image
+        if: env.FULL_DUMP == 'true'
         run: |
           docker run --rm \
             -v "${{ github.workspace }}:/output" \
             dump-script:latest
 
+      - name: Build nxtor Catalog
+        if: steps.catalog.outputs.ready == 'true'
+        shell: bash
+        run: |
+          state="$RUNNER_TEMP/catalog-data"
+          if [ "$FULL_DUMP" = true ]; then
+            python nxtor_catalog.py --state-dir "$state" --dump ./nxtor-source.json
+          else
+            feed="$RUNNER_TEMP/switch.atom"
+            curl --fail --silent --show-error --compressed --connect-timeout 12 \
+              --max-time 30 --retry 2 --retry-max-time 60 --max-filesize 1048576 \
+              https://feed.rutracker.cc/atom/f/1605.atom --output "$feed"
+            python nxtor_catalog.py --state-dir "$state" --atom "$feed"
+          fi
+
+      - name: Publish nxtor Catalog
+        if: steps.catalog.outputs.ready == 'true'
+        shell: bash
+        run: |
+          state="$RUNNER_TEMP/catalog-data"
+          git -C "$state" add -- nxtor.json nlib-cache.json
+          if ! git -C "$state" diff --cached --quiet; then
+            git -C "$state" -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -m 'Update nxtor catalog'
+            commit=$(git -C "$state" rev-parse HEAD)
+            git push origin "$commit:refs/heads/catalog-data"
+          fi
+
       - name: Generate Tag Name
+        if: env.FULL_DUMP == 'true'
         id: tag
         run: echo "tag_name=v$(date +'%Y.%m.%d-%H%M%S')" >> "$GITHUB_OUTPUT"
 
       - name: Create Release and Upload Asset
+        if: env.FULL_DUMP == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release create "${{ steps.tag.outputs.tag_name }}" \
             --title "Dump ${{ steps.tag.outputs.tag_name }}" \
             --notes "Automated data dump" \
-            ./result.json
+            ./result.json "$RUNNER_TEMP/catalog-data/nxtor.json"

@@ -32,6 +32,7 @@ options:
   -h, --help         show this help message and exit
   --posters, -p      download posters locally (bool)
   --screenshots, -s  add screenshots (if available) to the json dump (bool)
+  --catalog-source   also export topic IDs, title IDs, and previous hashes for nxtor
 ```
 
 ## Docker
@@ -40,9 +41,23 @@ options:
 docker compose up
 ```
 
-## Github Actions
+## nxtor catalog
 
-A special GitHub Action has been added that automatically creates a dump and publish. You can use it in **Actions → Run dump script and publish release**. Without local posters. Also, the action runs **once a month, on the 15th, at 3 AM**.
+The Docker run also creates `output/nxtor-source.json`. Use it to build the versioned catalog locally.
+
+```bash
+python nxtor_catalog.py --state-dir output/catalog --dump output/nxtor-source.json
+```
+
+On the first build, `--seed-catalog path/to/nxtor.json` preserves the artwork and descriptions of matching entries. The generator looks up base game Title IDs in Nlib, caches responses in `nlib-cache.json`, and uses the existing artwork and text when the lookup returns no media. It asks for Russian descriptions and requests English when the Russian field is empty.
+
+To apply a downloaded Atom feed to an existing catalog, run `python nxtor_catalog.py --state-dir output/catalog --atom switch.atom`. A changed magnet has an unknown size until a dump reports it. The catalog version increases when the catalog changes.
+
+## GitHub Actions
+
+**Run dump script and publish release** builds the full dump on the 15th of each month at 03:00 UTC. Between dumps, it checks the Switch Atom feed every two hours. In a manual run, leave **full_dump** enabled to initialize the catalog or rebuild it from the full dump. The monthly release contains `result.json` and `nxtor.json`.
+
+After the first successful full build, configure `https://raw.githubusercontent.com/bqio/switch-dumps/catalog-data/nxtor.json` as the Catalog URL in nxtor. The `catalog-data` branch holds the published catalog and the Nlib cache.
 
 ## API
 
